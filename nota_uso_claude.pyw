@@ -61,7 +61,6 @@ CORES = {
 HIST_PATH = os.path.join(APP_DIR, "historico.json")
 MIN_MANUAL = 60            # segundos entre atualizações manuais (⟳)
 JANELA_PROJ = {"five_hour": 3600, "seven_day": 6 * 3600}  # janela usada na projeção
-NIVEIS_AVISO = (80, 95)
 COR_ALERTA = "#E8870E"   # >= 80 %
 COR_CRITICA = "#D93025"  # >= 95 %
 
@@ -154,11 +153,9 @@ class IconeBandeja:
     Cliques chegam na fila `eventos` como "esquerdo" / "direito"."""
     WM_BANDEJA = 0x0400 + 20
     WM_DICA = 0x0400 + 21
-    WM_AVISO = 0x0400 + 22
 
     def __init__(self, caminho_icone, dica):
         self.eventos = queue.Queue()
-        self._aviso = ("", "")
         self._icone, self._dica, self.hwnd = caminho_icone, dica, None
         u32, s32 = ctypes.windll.user32, ctypes.windll.shell32
         u32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -205,11 +202,6 @@ class IconeBandeja:
         if msg == self.WM_DICA:
             ctypes.windll.shell32.Shell_NotifyIconW(1, ctypes.byref(self._nid(0x4)))  # NIM_MODIFY
             return 0
-        if msg == self.WM_AVISO:
-            n = self._nid(0x10)  # NIF_INFO
-            n.szInfoTitle, n.szInfo, n.dwInfoFlags = self._aviso[0][:63], self._aviso[1][:255], 0x1
-            ctypes.windll.shell32.Shell_NotifyIconW(1, ctypes.byref(n))
-            return 0
         if msg == 0x0002:  # WM_DESTROY
             ctypes.windll.shell32.Shell_NotifyIconW(2, ctypes.byref(self._nid(0)))  # NIM_DELETE
             ctypes.windll.user32.PostQuitMessage(0)
@@ -221,12 +213,6 @@ class IconeBandeja:
             self._dica = texto
             if self.hwnd:
                 ctypes.windll.user32.PostMessageW(self.hwnd, self.WM_DICA, 0, 0)
-
-    def aviso(self, titulo, texto):
-        """Notificação do Windows (balão) a partir do ícone da bandeja."""
-        self._aviso = (titulo, texto)
-        if self.hwnd:
-            ctypes.windll.user32.PostMessageW(self.hwnd, self.WM_AVISO, 0, 0)
 
     def remover(self):
         if self.hwnd:
@@ -527,7 +513,6 @@ class Nota(tk.Tk):
         self.ocupado = False
         self.timer = None
         self.hist = self._ler_hist()
-        self.piscando = False
         self.visivel = not self.cfg.get("so_com_claude", True) or claude_aberto()
 
         self.overrideredirect(True)
@@ -594,7 +579,28 @@ class Nota(tk.Tk):
                 self.visivel = False
                 self._salvar_config()
                 self.withdraw()
+        self._manter_visivel()
         self.after(3000, self._vigiar_claude)
+
+    def _manter_visivel(self):
+        """Se a janela ficou sob a barra de tarefas (ou fora da tela), traz de volta."""
+        if not self.visivel:
+            return
+        try:
+            tela_h = self.winfo_vrootheight() + self.winfo_vrooty()
+            tela_l = self.winfo_vrootx()
+            tela_r = tela_l + self.winfo_vrootwidth()
+            x, y, h, w = self.winfo_x(), self.winfo_y(), self.winfo_height(), self.winfo_width()
+            ny, nx = y, x
+            if y + h > tela_h - 48:      # 48 px ≈ barra de tarefas
+                ny = max(0, tela_h - 48 - h)
+            if x + w < tela_l + 40 or x > tela_r - 40:
+                nx = tela_r - w - 40
+            if (nx, ny) != (x, y):
+                self.geometry(f"+{nx}+{ny}")
+                self._salvar_config()
+        except Exception:
+            pass
 
     def _atalho(self, caminho, var):
         """Cria ou remove um atalho (.lnk) para este app, conforme a caixa do menu."""
@@ -638,11 +644,13 @@ class Nota(tk.Tk):
 
     def _cor_barra(self, pct, barra, mini=False):
         """Cada barra pela sua própria porcentagem: verde < 50, amarelo < 80, laranja, vermelho."""
+        if mini and self.cfg.get("mini_branco"):
+            return barra  # barras brancas: sempre branco sólido, sem mudar de cor
         if pct >= 95:
             return COR_CRITICA
         if pct >= 80:
             return COR_ALERTA
-        if self.cfg.get("cor_auto", True) and not (mini and self.cfg.get("mini_branco")):
+        if self.cfg.get("cor_auto", True):
             return CORES["Amarelo"][2] if pct >= 50 else CORES["Verde"][2]
         return barra
 
@@ -675,44 +683,6 @@ class Nota(tk.Tk):
                 json.dump(self.hist, f)
         except OSError:
             pass
-
-    # avisos de limite (80% e 95%), uma vez por janela de reinício
-    def _checar_avisos(self):
-        vistos = set(self.cfg.get("avisados", []))
-        atuais = set()
-        for chave, nome in LIMITES[:2]:
-            lim = (self.dados or {}).get(chave)
-            if not isinstance(lim, dict) or lim.get("utilization") is None:
-                continue
-            pct = float(lim["utilization"])
-            for nivel in NIVEIS_AVISO:
-                k = f"{chave}|{lim.get('resets_at')}|{nivel}"
-                if pct >= nivel:
-                    atuais.add(k)
-                    if k not in vistos:
-                        # passou dos dois níveis de uma vez: avisa só o maior
-                        if nivel == NIVEIS_AVISO[0] and pct >= NIVEIS_AVISO[-1]:
-                            continue
-                        self._alertar(nome, pct, lim.get("resets_at"))
-        self.cfg["avisados"] = sorted(atuais)
-
-    def _alertar(self, nome, pct, resets_at):
-        texto = f"{nome}: {pct:.0f}% usado. {fmt_reinicio(resets_at)}".strip()
-        if self.bandeja:
-            self.bandeja.aviso("Uso do Claude", texto)
-        self._piscar()
-
-    def _piscar(self, n=8):
-        if n == 8:
-            if self.piscando or not self.visivel:
-                return
-            self.piscando = True
-        if n == 0:
-            self.piscando = False
-            self.attributes("-alpha", self._opacidade())
-            return
-        self.attributes("-alpha", 0.35 if n % 2 else 1.0)
-        self.after(350, lambda: self._piscar(n - 1))
 
     def _tique(self):
         """A cada 30 s redesenha, para a contagem regressiva andar entre as consultas."""
@@ -859,40 +829,51 @@ class Nota(tk.Tk):
     def _menu(self, x=None, y=None):
         m = tk.Menu(self, tearoff=0)
         compacto = self.cfg.get("compacto", False)
-        m.add_command(label="Voltar para a nota completa" if compacto else "Modo compacto (canto da tela)",
+        m.add_command(label="Voltar para a nota completa" if compacto else "Modo compacto",
                       command=self._alternar_compacto)
-        transp = tk.Menu(m, tearoff=0)
-        self._var_opac = tk.DoubleVar(value=self.cfg.get("opacidade", 0.7))
-        for rotulo, v in (("Nenhuma", 1.0), ("Leve", 0.85), ("Média", 0.7), ("Forte", 0.5)):
-            transp.add_radiobutton(label=rotulo, variable=self._var_opac, value=v,
-                                   command=lambda v=v: self._trocar_opacidade(v))
-        m.add_cascade(label="Transparência (modo compacto)", menu=transp)
-        self._var_branco = tk.BooleanVar(value=self.cfg.get("mini_branco", False))
-        m.add_checkbutton(label="Barras brancas com borda preta (compacto)", variable=self._var_branco,
-                          command=self._trocar_branco)
+        m.add_command(label="Atualizar agora", command=self.atualizar_manual)
+        m.add_command(label="Histórico de uso…", command=self._historico)
         m.add_separator()
-        cores = tk.Menu(m, tearoff=0)
+
+        # Aparência
+        ap = tk.Menu(m, tearoff=0)
+        cores = tk.Menu(ap, tearoff=0)
         self._var_cor = tk.StringVar(value=self.cfg.get("cor", "Amarelo"))
         for nome in CORES:
             cores.add_radiobutton(label=nome, variable=self._var_cor, value=nome,
                                   command=lambda n=nome: self._trocar_cor(n))
-        m.add_cascade(label="Cor", menu=cores)
         self._var_auto = tk.BooleanVar(value=self.cfg.get("cor_auto", True))
-        m.add_checkbutton(label="Cor automática pelo uso (verde → amarelo → vermelho)",
-                          variable=self._var_auto, command=self._trocar_auto)
-        m.add_command(label="Histórico de uso…", command=self._historico)
+        ap.add_checkbutton(label="Cor automática pelo uso", variable=self._var_auto,
+                           command=self._trocar_auto)
+        ap.add_cascade(label="Cor fixa", menu=cores)
+        ap.add_separator()
+        transp = tk.Menu(ap, tearoff=0)
+        self._var_opac = tk.DoubleVar(value=self.cfg.get("opacidade", 0.7))
+        for rotulo, v in (("Nenhuma", 1.0), ("Leve", 0.85), ("Média", 0.7), ("Forte", 0.5)):
+            transp.add_radiobutton(label=rotulo, variable=self._var_opac, value=v,
+                                   command=lambda v=v: self._trocar_opacidade(v))
+        ap.add_cascade(label="Transparência (compacto)", menu=transp)
+        self._var_branco = tk.BooleanVar(value=self.cfg.get("mini_branco", False))
+        ap.add_checkbutton(label="Barras brancas (compacto)", variable=self._var_branco,
+                           command=self._trocar_branco)
+        ap.add_separator()
         self._var_topo = tk.BooleanVar(value=self.cfg.get("topmost", True))
-        m.add_checkbutton(label="Sempre visível", variable=self._var_topo, command=self._trocar_topo)
+        ap.add_checkbutton(label="Sempre visível", variable=self._var_topo, command=self._trocar_topo)
+        m.add_cascade(label="Aparência", menu=ap)
+
+        # Inicialização
+        ini = tk.Menu(m, tearoff=0)
         self._var_so_claude = tk.BooleanVar(value=self.cfg.get("so_com_claude", True))
-        m.add_checkbutton(label="Aparecer só com o Claude aberto", variable=self._var_so_claude,
-                          command=self._trocar_so_claude)
+        ini.add_checkbutton(label="Aparecer só com o Claude aberto", variable=self._var_so_claude,
+                            command=self._trocar_so_claude)
         self._var_inicio = tk.BooleanVar(value=os.path.exists(_atalho_inicializar()))
-        m.add_checkbutton(label="Abrir quando o PC ligar", variable=self._var_inicio,
-                          command=lambda: self._atalho(_atalho_inicializar(), self._var_inicio))
+        ini.add_checkbutton(label="Abrir quando o PC ligar", variable=self._var_inicio,
+                            command=lambda: self._atalho(_atalho_inicializar(), self._var_inicio))
         self._var_desk = tk.BooleanVar(value=os.path.exists(_atalho_desktop()))
-        m.add_checkbutton(label="Ícone na área de trabalho", variable=self._var_desk,
-                          command=lambda: self._atalho(_atalho_desktop(), self._var_desk))
-        m.add_command(label="Atualizar agora", command=self.atualizar_manual)
+        ini.add_checkbutton(label="Ícone na área de trabalho", variable=self._var_desk,
+                            command=lambda: self._atalho(_atalho_desktop(), self._var_desk))
+        m.add_cascade(label="Inicialização", menu=ini)
+
         m.add_separator()
         if self.auth.logado:
             m.add_command(label="Sair da conta", command=self._sair)
@@ -1177,7 +1158,6 @@ class Nota(tk.Tk):
                 if tipo == "ok":
                     self.dados, self.ultima, self.status = valor, datetime.now(), ""
                     self._gravar_hist()
-                    self._checar_avisos()
                     self._salvar_config()
                     self._agendar(POLL_SEG)
                     self._atualizar_dica()
