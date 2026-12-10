@@ -654,13 +654,19 @@ class Nota(tk.Tk):
         """Cada barra pela sua própria porcentagem: verde < 50, amarelo < 80, laranja, vermelho."""
         if mini and self.cfg.get("mini_branco"):
             return barra  # barras brancas: sempre branco sólido, sem mudar de cor
+        if not self.cfg.get("cor_auto", True):
+            # cor fixa: todas as barras na mesma cor, salvo se o alerta estiver ligado
+            if self.cfg.get("alerta_cor", False):
+                if pct >= 95:
+                    return COR_CRITICA
+                if pct >= 80:
+                    return COR_ALERTA
+            return barra
         if pct >= 95:
             return COR_CRITICA
         if pct >= 80:
             return COR_ALERTA
-        if self.cfg.get("cor_auto", True):
-            return CORES["Amarelo"][2] if pct >= 50 else CORES["Verde"][2]
-        return barra
+        return CORES["Amarelo"][2] if pct >= 50 else CORES["Verde"][2]
 
     def _cor_por_uso(self):
         pcts = [float(l["utilization"]) for k in ("five_hour", "seven_day")
@@ -854,6 +860,9 @@ class Nota(tk.Tk):
         ap.add_checkbutton(label="Cor automática pelo uso", variable=self._var_auto,
                            command=self._trocar_auto)
         ap.add_cascade(label="Cor fixa", menu=cores)
+        self._var_alerta = tk.BooleanVar(value=self.cfg.get("alerta_cor", False))
+        ap.add_checkbutton(label="Alerta laranja/vermelho (80% / 95%) na cor fixa",
+                           variable=self._var_alerta, command=self._trocar_alerta)
         ap.add_separator()
         transp = tk.Menu(ap, tearoff=0)
         self._var_opac = tk.DoubleVar(value=self.cfg.get("opacidade", 0.7))
@@ -890,6 +899,11 @@ class Nota(tk.Tk):
             b = self.btns[1]
             x, y = b.winfo_rootx(), b.winfo_rooty() + b.winfo_height()
         m.tk_popup(x, y)
+
+    def _trocar_alerta(self):
+        self.cfg["alerta_cor"] = self._var_alerta.get()
+        self._salvar_config()
+        self._renderizar()
 
     def _trocar_auto(self):
         self.cfg["cor_auto"] = self._var_auto.get()
