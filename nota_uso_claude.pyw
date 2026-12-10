@@ -845,7 +845,6 @@ class Nota(tk.Tk):
         compacto = self.cfg.get("compacto", False)
         m.add_command(label="Voltar para a nota completa" if compacto else "Modo compacto",
                       command=self._alternar_compacto)
-        m.add_command(label="Atualizar agora", command=self.atualizar_manual)
         m.add_command(label="Histórico de uso…", command=self._historico)
         m.add_separator()
 
@@ -895,6 +894,8 @@ class Nota(tk.Tk):
         if self.auth.logado:
             m.add_command(label="Sair da conta", command=self._sair)
         m.add_command(label="Fechar", command=self.fechar)
+        m.add_separator()
+        m.add_command(label="Atualizar agora", command=self.atualizar_manual)  # último: fica ao alcance
         if x is None:
             b = self.btns[1]
             x, y = b.winfo_rootx(), b.winfo_rooty() + b.winfo_height()
