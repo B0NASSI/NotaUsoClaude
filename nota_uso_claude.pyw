@@ -10,6 +10,7 @@ import ctypes
 import hashlib
 import http.server
 import json
+import math
 import os
 import subprocess
 import sys
@@ -60,7 +61,7 @@ CORES = {
 }
 HIST_PATH = os.path.join(APP_DIR, "historico.json")
 MIN_MANUAL = 60            # segundos entre atualizações manuais (⟳)
-JANELA_PROJ = {"five_hour": 3600, "seven_day": 6 * 3600}  # janela usada na projeção
+JANELA_PROJ = {"five_hour": (7200, 1200), "seven_day": (12 * 3600, 3 * 3600)}  # (janela, tau) em s
 COR_ALERTA = "#E8870E"   # >= 80 %
 COR_CRITICA = "#D93025"  # >= 95 %
 
@@ -458,23 +459,30 @@ def _parse_iso(iso):
 
 
 def projetar(hist, chave, pct, resets_at):
-    """Estima quando o limite chega a 100% no ritmo recente.
-    Devolve um datetime só se isso acontecer ANTES do reinício; senão None."""
+    """Estima quando o limite chega a 100% (média móvel com peso exponencial: as leituras
+    recentes pesam mais). Devolve um datetime só se isso acontecer ANTES do reinício."""
     agora = time.time()
-    janela = JANELA_PROJ.get(chave, 3600)
+    janela, tau = JANELA_PROJ.get(chave, (7200, 1200))
     amostras = [(h["t"], h[chave]) for h in hist if h.get(chave) is not None and h["t"] >= agora - janela]
     # só vale desde o último reinício (queda de uso)
     for i in range(len(amostras) - 1, 0, -1):
         if amostras[i][1] < amostras[i - 1][1] - 3:
             amostras = amostras[i:]
             break
-    if len(amostras) < 2:
+    if len(amostras) < 2 or amostras[-1][0] - amostras[0][0] < 600 or pct >= 100:
         return None
-    t0, p0 = amostras[0]
-    t1, p1 = amostras[-1]
-    if t1 - t0 < 600 or p1 <= p0 or pct >= 100:
+    # ritmo = soma(peso * pontos ganhos) / soma(peso * tempo), peso = exp(-idade / tau)
+    num = den = 0.0
+    for (t0, p0), (t1, p1) in zip(amostras, amostras[1:]):
+        dt = t1 - t0
+        if dt <= 0 or dt > 1800:   # lacuna (app fechado): não conta como ritmo
+            continue
+        w = math.exp(-(agora - t1) / tau)
+        num += w * max(0.0, p1 - p0)
+        den += w * dt
+    if den <= 0 or num <= 0:
         return None
-    ritmo = (p1 - p0) / (t1 - t0)  # pontos percentuais por segundo
+    ritmo = num / den  # pontos percentuais por segundo
     alvo = datetime.fromtimestamp(agora + (100 - pct) / ritmo).astimezone()
     reset = _parse_iso(resets_at)
     if reset and alvo >= reset:
